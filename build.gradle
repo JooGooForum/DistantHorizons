@@ -73,7 +73,7 @@ tasks.named('assemble') {
     setDependsOn([])
     dependsOn collectJars, collectDevJars
 }
-tasks.named('check') { dependsOn dhBuild.task(":${dhLoader}:check") }
+tasks.named('check') { dependsOn dhBuild.task(":${dhLoader}:check"), dhBuild.task(':core:test') }
 tasks.named('clean') { dependsOn dhBuild.task(':clean') }
 
 // Keep RFG from preparing Minecraft for this source-less wrapper project.
