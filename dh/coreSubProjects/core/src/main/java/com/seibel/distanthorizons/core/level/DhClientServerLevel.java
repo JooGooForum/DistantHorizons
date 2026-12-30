@@ -61,6 +61,7 @@ public class DhClientServerLevel extends AbstractDhServerLevel implements IDhCli
 		this.serverLevelWrapper.setDhLevel(this);
 		this.clientside = new ClientLevelModule(this);
 		this.runRepoReliantSetup();
+		this.startBackgroundTasks();
 	}
 	
 	//endregion
@@ -190,9 +191,9 @@ public class DhClientServerLevel extends AbstractDhServerLevel implements IDhCli
 	@Override
 	public void close()
 	{
+		this.serverside.lodRequestModule.close();
 		this.clientside.close();
 		super.close();
-		this.serverside.close();
 		LOGGER.info("Closed " + this.getClass().getSimpleName() + " for " + this.getServerLevelWrapper());
 	}
 	

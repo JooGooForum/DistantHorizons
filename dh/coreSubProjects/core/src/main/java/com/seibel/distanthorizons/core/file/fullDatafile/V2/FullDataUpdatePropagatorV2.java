@@ -17,7 +17,7 @@ import com.seibel.distanthorizons.core.render.renderer.DebugWireframeHandler;
 import com.seibel.distanthorizons.core.render.renderer.IDebugRenderable;
 import com.seibel.distanthorizons.core.sql.DbConnectionClosedException;
 import com.seibel.distanthorizons.core.util.ExceptionUtil;
-import com.seibel.distanthorizons.core.util.ThreadUtil;
+import com.seibel.distanthorizons.core.util.threading.SharedBackgroundTask;
 import com.seibel.distanthorizons.core.util.WorldGenUtil;
 import com.seibel.distanthorizons.core.util.threading.PriorityTaskPicker;
 import com.seibel.distanthorizons.core.util.threading.ThreadPoolUtil;
@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseable
 {
@@ -55,8 +56,9 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 	/** how many parent update tasks can be in the queue at once */
 	public static int getMaxPropagateTaskCount() { return NUMBER_OF_PARENT_UPDATE_TASKS_PER_THREAD * Config.Common.MultiThreading.numberOfThreads.get(); }
 	
-	private final ExecutorService regenQueueingThread;
-	private boolean generationQueueRunning = false;
+	private SharedBackgroundTask updateQueueTask;
+	private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
+	private boolean closed;
 	
 	
 	
@@ -66,13 +68,6 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 	 */
 	private final Set<Long> updatingPosSet = ConcurrentHashMap.newKeySet();
 	private final Set<Long> generatingPosSet = ConcurrentHashMap.newKeySet();
-	
-	/**
-	 * It'd be better if we could be told when changes are available,
-	 * then run the update thread, but having a constantly running background
-	 * thread is simpler to deal with and gets the job done.
-	 */
-	public final ThreadPoolExecutor updateQueueProcessor;
 	
 	private final IDhLevel dhLevel;
 	
@@ -93,12 +88,6 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 		this.dataUpdater = dataUpdater;
 		
 		this.dhLevel = dhLevel;
-		
-		// update propagation doesn't need to be run on the server since only the highest detail level is needed
-		this.updateQueueProcessor = ThreadUtil.makeSingleThreadPool("Update Propagate Queue [" + dhLevel.getLevelWrapper().getDhIdentifier() + "]");
-		this.updateQueueProcessor.execute(this::runUpdateQueue);
-		
-		this.regenQueueingThread = ThreadUtil.makeSingleThreadPool("Regen Queue [" + dhLevel.getLevelWrapper().getDhIdentifier() + "]");
 	}
 	
 	//endregion
@@ -110,50 +99,56 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 	//================//
 	//region
 	
-	private void runUpdateQueue()
+	/** Start only after the provider and its owning level have finished initialization. */
+	public void start()
 	{
-		while (!Thread.interrupted())
+		if (this.updateQueueTask == null)
 		{
-			try
-			{
-				Thread.sleep(PROPAGATE_QUEUE_THREAD_DELAY_IN_MS);
-				
-				PriorityTaskPicker.Executor executor = ThreadPoolUtil.getUpdatePropagatorExecutor();
-				if (executor == null 
-					|| executor.isTerminated())
+			this.updateQueueTask = SharedBackgroundTask.start(this::runUpdateQueue,
+				PROPAGATE_QUEUE_THREAD_DELAY_IN_MS, () -> PROPAGATE_QUEUE_THREAD_DELAY_IN_MS, e ->
 				{
-					continue;
-				}
-				
-				// update positions closest to the player (if not on a server)
-				// to make world gen appear faster
-				DhBlockPos targetBlockPos = DhBlockPos.ZERO;
-				if (MC_CLIENT != null 
-					&& MC_CLIENT.playerExists())
-				{
-					targetBlockPos = MC_CLIENT.getPlayerBlockPos();
-				}
-				
-				this.runParentUpdates(executor, targetBlockPos);
-				
-				this.runChildUpdates(executor, targetBlockPos);
-				
-				this.tryQueueRegeneration(targetBlockPos);
-			}
-			catch (InterruptedException ignored)
-			{
-				Thread.currentThread().interrupt();
-			}
-			catch (Exception e)
-			{
-				if (!ExceptionUtil.isInterruptOrReject(e)
-					&& !DbConnectionClosedException.isClosedException(e))
-				{
-					LOGGER.error("Unexpected error in the parent update queue thread. Error: " + e.getMessage(), e);
-				}
-			}
+					if (!ExceptionUtil.isInterruptOrReject(e) && !DbConnectionClosedException.isClosedException(e))
+					{
+						LOGGER.error("Unexpected error in the update queue for [" + this.dhLevel.getLevelWrapper().getDhIdentifier() + "].", e);
+					}
+				});
 		}
 	}
+
+	private void runUpdateQueue()
+	{
+		PriorityTaskPicker.Executor executor = ThreadPoolUtil.getUpdatePropagatorExecutor();
+		if (executor == null || executor.isTerminated())
+		{
+			return;
+		}
+		DhBlockPos targetBlockPos = DhBlockPos.ZERO;
+		if (MC_CLIENT != null && MC_CLIENT.playerExists())
+		{
+			targetBlockPos = MC_CLIENT.getPlayerBlockPos();
+		}
+		this.runParentUpdates(executor, targetBlockPos);
+		this.runChildUpdates(executor, targetBlockPos);
+		this.tryQueueRegeneration(targetBlockPos);
+	}
+
+	/** Queued updates and completion callbacks must not access the repo after close. */
+	private void runIfOpen(Runnable action)
+	{
+		this.lifecycleLock.readLock().lock();
+		try
+		{
+			if (!this.closed)
+			{
+				action.run();
+			}
+		}
+		finally
+		{
+			this.lifecycleLock.readLock().unlock();
+		}
+	}
+
 	
 	
 	
@@ -211,7 +206,7 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 			
 			try
 			{
-				executor.execute(() ->
+				executor.execute(() -> this.runIfOpen(() ->
 				{
 					ReentrantLock parentWriteLock = this.dataUpdater.updateLockProvider.getLock(parentInputPos);
 					boolean parentLocked = false;
@@ -305,10 +300,10 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 						
 						this.updatingPosSet.remove(parentInputPos);
 					}
-				});
+				}));
 			}
 			catch (RejectedExecutionException ignore)
-			{ /* the executor was shut down, it should be back up shortly and able to accept new jobs */ }
+			{ this.updatingPosSet.remove(parentInputPos); }
 			catch (Exception e)
 			{
 				this.updatingPosSet.remove(parentInputPos);
@@ -357,7 +352,7 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 				
 				try
 				{
-					executor.execute(() ->
+					executor.execute(() -> this.runIfOpen(() ->
 					{
 						// Don't downsample extremely large LODs
 						// since they'll take a long time and take up a lot of disk space
@@ -472,10 +467,10 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 							
 							this.updatingPosSet.remove(parentOutputPos);
 						}
-					});
+					}));
 				}
 				catch (RejectedExecutionException ignore)
-				{ /* the executor was shut down, it should be back up shortly and able to accept new jobs */ }
+				{ this.updatingPosSet.remove(parentOutputPos); }
 				catch (Exception e)
 				{
 					this.updatingPosSet.remove(parentOutputPos);
@@ -494,7 +489,7 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 	//=============//
 	//region
 	
-	/** does nothing if the queue thread is already running */
+	/** Called only by the non-overlapping update scan. */
 	private void tryQueueRegeneration(DhBlockPos targetBlockPos)
 	{
 		boolean canQueueRegen = false;
@@ -520,44 +515,16 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 		}
 		
 		
-		// only let one queue thread run at a time
-		if (this.generationQueueRunning)
+		// The shared registration serializes scans. Queue one finite batch per tick,
+		// yielding to other dimensions instead of occupying a worker until gen fills.
+		GeneratedFullDataSourceProvider genProvider = (GeneratedFullDataSourceProvider)this.provider;
+		if (genProvider.canQueueRetrievalNow())
 		{
-			return;
+			this.queueRegeneration(genProvider, targetBlockPos);
 		}
-		this.generationQueueRunning = true;
-		
-		// queue world generation tasks on its own thread since this process is very slow and would lag the server thread
-		this.regenQueueingThread.execute(() ->
-		{
-			try
-			{
-				GeneratedFullDataSourceProvider genProvider = (GeneratedFullDataSourceProvider)this.provider;
-				
-				
-				// queue generation tasks until the generator is full, or there are no more tasks to generate
-				boolean taskStarted = true;
-				while (genProvider.canQueueRetrievalNow()
-					&& taskStarted)
-				{
-					taskStarted = this.queueRegeneration(genProvider, targetBlockPos);
-				}
-			}
-			catch (Exception e)
-			{
-				if (!ExceptionUtil.isInterruptOrReject(e)
-					&& !DbConnectionClosedException.isClosedException(e))
-				{
-					LOGGER.error("Regen queueing exception: " + e.getMessage(), e);
-				}
-			}
-			finally
-			{
-				this.generationQueueRunning = false;
-			}
-		});
 	}
 	
+
 	/** @return true if a task was queued */
 	private boolean queueRegeneration(GeneratedFullDataSourceProvider genProvider, DhBlockPos targetBlockPos)
 	{
@@ -596,7 +563,8 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 			// since we don't have a specific player we're targeting
 			maxRegenBlockDistance = -1;
 		}
-		int maxRegenTaskCount = GeneratedFullDataSourceProvider.getMaxRetrievalQueueCount();
+		// Keep each shared-worker scan finite even with a large retrieval queue.
+		int maxRegenTaskCount = Math.min(32, GeneratedFullDataSourceProvider.getMaxRetrievalQueueCount());
 		
 		LongArrayList updatePosList = this.provider.repo.getChildPositionsToRegen(
 			targetBlockPos.getX(), targetBlockPos.getZ(), 
@@ -709,7 +677,7 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 				
 				if (finishedGenerating)
 				{
-					this.provider.repo.setRegenerate(updatePos, false);
+					this.runIfOpen(() -> this.provider.repo.setRegenerate(updatePos, false));
 				}
 				
 				return null;
@@ -741,14 +709,18 @@ public class FullDataUpdatePropagatorV2 implements IDebugRenderable, AutoCloseab
 	@Override
 	public void close()
 	{
-		if (this.updateQueueProcessor != null)
+		if (this.updateQueueTask != null)
 		{
-			this.updateQueueProcessor.shutdownNow();
+			this.updateQueueTask.close();
 		}
-		
-		if (this.regenQueueingThread != null)
+		this.lifecycleLock.writeLock().lock();
+		try
 		{
-			this.regenQueueingThread.shutdownNow();
+			this.closed = true;
+		}
+		finally
+		{
+			this.lifecycleLock.writeLock().unlock();
 		}
 	}
 	

@@ -24,13 +24,12 @@ import com.seibel.distanthorizons.core.level.*;
 import com.seibel.distanthorizons.core.logging.DhLoggerBuilder;
 import com.seibel.distanthorizons.core.logging.f3.F3Screen;
 import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPos2D;
-import com.seibel.distanthorizons.core.util.ThreadUtil;
+import com.seibel.distanthorizons.core.util.threading.SharedBackgroundTask;
 import com.seibel.distanthorizons.core.world.DhApiWorldProxy;
 import com.seibel.distanthorizons.core.logging.DhLogger;
 
 import java.io.Closeable;
 import java.util.List;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -47,7 +46,7 @@ public class LodRequestModule implements Closeable
 	
 	private final IDhLevel level;
 	private final GeneratedFullDataSourceProvider.IOnWorldGenCompleteListener onWorldGenCompleteListener;
-	private final ThreadPoolExecutor tickerThread;
+	private SharedBackgroundTask tickerTask;
 	
 	private final GeneratedFullDataSourceProvider dataSourceProvider;
 	private final Supplier<? extends AbstractLodRequestState> worldGenStateSupplier;
@@ -73,9 +72,16 @@ public class LodRequestModule implements Closeable
 		this.dataSourceProvider = dataSourceProvider;
 		this.worldGenStateSupplier = worldGenStateSupplier;
 		
-		String levelId = this.level.getLevelWrapper().getDhIdentifier();
-		this.tickerThread = ThreadUtil.makeSingleDaemonThreadPool("Request Module Ticker ["+levelId+"]");
-		this.tickerThread.execute(this::tickLoop);
+	}
+
+	/** Called by the level after its concrete constructor has initialized all state. */
+	public void start()
+	{
+		if (this.tickerTask == null)
+		{
+			this.tickerTask = SharedBackgroundTask.start(this::tick, 20, () -> 20,
+				e -> LOGGER.error("Unexpected LOD request tick error for [" + this.level.getLevelWrapper().getDhIdentifier() + "].", e));
+		}
 	}
 	
 	//endregion
@@ -87,35 +93,6 @@ public class LodRequestModule implements Closeable
 	//=========//
 	//region
 	
-	private void tickLoop()
-	{
-		try
-		{
-			// Initial wait is to prevent an issue
-			// where this starts before the child object's constructor finishes,
-			// causing null pointers on final non-null references.
-			// The try-catch in the while loop should also handle this
-			// but this way we shouldn't have error logs.
-			Thread.sleep(500);
-			
-			// run until the threadpool is shut down
-			while (!Thread.interrupted())
-			{
-				try
-				{
-					Thread.sleep(20);
-					
-					this.tick();
-				}
-				catch (InterruptedException e) { throw e; }
-				catch (Exception e)
-				{
-					LOGGER.error("Unexpected error in [" + LodRequestModule.class.getSimpleName() + "] tick loop, error: [" + e.getMessage() + "].", e);
-				}
-			}
-		}
-		catch (InterruptedException ignore) { }
-	}
 	private void tick()
 	{
 		boolean shouldDoWorldGen = this.onWorldGenCompleteListener.shouldDoWorldGen();
@@ -167,6 +144,7 @@ public class LodRequestModule implements Closeable
 		{
 			LOGGER.warn("Failed to start world gen due to concurrency");
 			newWgs.closeAsync(false);
+			return;
 		}
 		
 		dataFileHandler.addWorldGenCompleteListener(this.onWorldGenCompleteListener);
@@ -209,7 +187,10 @@ public class LodRequestModule implements Closeable
 	@Override
 	public void close()
 	{
-		this.tickerThread.shutdownNow();
+		if (this.tickerTask != null)
+		{
+			this.tickerTask.close();
+		}
 		
 		// shutdown the world-gen
 		AbstractLodRequestState worldGenState = this.lodRequestStateRef.get();

@@ -14,7 +14,7 @@ import com.seibel.distanthorizons.core.network.messages.fullData.FullDataSourceR
 import com.seibel.distanthorizons.core.network.messages.fullData.FullDataSourceResponseMessage;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.sql.dto.BeaconBeamDTO;
-import com.seibel.distanthorizons.core.util.ThreadUtil;
+import com.seibel.distanthorizons.core.util.threading.SharedBackgroundTask;
 import com.seibel.distanthorizons.core.util.threading.ThreadPoolUtil;
 
 import java.util.List;
@@ -30,7 +30,7 @@ public class FullDataSourceRequestHandler implements AutoCloseable
 	
 	
 	private final AbstractDhServerLevel serverLevel;
-	private final ThreadPoolExecutor tickerThread;
+	private SharedBackgroundTask tickerTask;
 	
 	private String getLevelIdentifier() { return this.serverLevel.getLevelWrapper().getDhIdentifier(); }
 	private GeneratedFullDataSourceProvider fullDataSourceProvider() { return this.serverLevel.serverside.fullDataFileHandler; }
@@ -49,9 +49,15 @@ public class FullDataSourceRequestHandler implements AutoCloseable
 	{
 		this.serverLevel = serverLevel;
 		
-		String levelId = this.serverLevel.getServerLevelWrapper().getDhIdentifier();
-		this.tickerThread = ThreadUtil.makeSingleDaemonThreadPool("DataSource Request Ticker ["+levelId+"]");
-		this.tickerThread.execute(this::tickLoop);
+	}
+
+	public void start()
+	{
+		if (this.tickerTask == null)
+		{
+			this.tickerTask = SharedBackgroundTask.start(this::tick, 20, () -> 20,
+				e -> LOGGER.error("Unexpected data source request tick error for [" + this.getLevelIdentifier() + "].", e));
+		}
 	}
 	
 	
@@ -298,18 +304,6 @@ public class FullDataSourceRequestHandler implements AutoCloseable
 	// ticking //
 	//=========//
 	
-	private void tickLoop()
-	{
-		try
-		{
-			while (!Thread.interrupted())
-			{
-				Thread.sleep(20);
-				this.tick();
-			}
-		}
-		catch (InterruptedException ignore) { }
-	}
 	private void tick()
 	{
 		// Send finished data source requests
@@ -363,7 +357,10 @@ public class FullDataSourceRequestHandler implements AutoCloseable
 	@Override 
 	public void close()
 	{
-		this.tickerThread.shutdownNow();
+		if (this.tickerTask != null)
+		{
+			this.tickerTask.close();
+		}
 	}
 	
 	

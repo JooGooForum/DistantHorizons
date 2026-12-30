@@ -173,6 +173,8 @@ public class DhClientLevel extends AbstractDhLevel implements IDhClientLevel
 		
 		this.clientside.startRenderer();
 		LOGGER.info("Started DHLevel for " + this.levelWrapper + " with saves at " + this.saveStructure);
+		this.remoteDataSourceProvider.startBackgroundTasks();
+		this.lodRequestModule.start();
 	}
 	private void registerNetworkHandlers()
 	{

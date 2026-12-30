@@ -43,7 +43,7 @@ import com.seibel.distanthorizons.core.render.renderer.DebugWireframeHandler;
 import com.seibel.distanthorizons.core.render.renderer.IDebugRenderable;
 import com.seibel.distanthorizons.core.util.ExceptionUtil;
 import com.seibel.distanthorizons.core.util.LodUtil.AssertFailureException;
-import com.seibel.distanthorizons.core.util.ThreadUtil;
+import com.seibel.distanthorizons.core.util.threading.SharedBackgroundTask;
 import com.seibel.distanthorizons.core.util.objects.DataCorruptedException;
 import com.seibel.distanthorizons.core.util.objects.RollingAverage;
 import com.seibel.distanthorizons.core.util.objects.UncheckedInterruptedException;
@@ -76,19 +76,14 @@ public class WorldGenerationQueue implements IFullDataSourceRetrievalQueue, IDeb
 	private final ConcurrentHashMap<Long, DataSourceRetrievalTask> inProgressGenTasksByLodPos = new ConcurrentHashMap<>();
 	
 	
-	private boolean canRegenerate = false;
+	private volatile boolean canRegenerate = false;
 	
 	/** If not null this generator is in the process of shutting down */
 	private volatile CompletableFuture<Void> generatorClosingFuture = null;
 	
-	/** 
-	 * having a single thread queue for world gen can cause a bottleneck,
-	 * however that's usually only for extremely fast custom generators
-	 * and doesn't generally come up in normal gameplay.
-	 */
-	private final ExecutorService queueingThread = ThreadUtil.makeSingleThreadPool("World Gen Queue");
-	private boolean generationQueueRunning = false;
-	private DhBlockPos2D generationTargetPos = DhBlockPos2D.ZERO;
+	private SharedBackgroundTask queueingTask;
+	private volatile DhBlockPos2D generationTargetPos = DhBlockPos2D.ZERO;
+
 		
 	/** just used for rendering to the F3 menu */
 	private long estimatedRemainingChunkCount = 0;
@@ -229,45 +224,33 @@ public class WorldGenerationQueue implements IFullDataSourceRetrievalQueue, IDeb
 	}
 	private synchronized void tryQueueNewWorldGenRequestsAsync()
 	{
-		if (!DhApiWorldProxy.INSTANCE.worldLoaded()
+		if (this.queueingTask == null && this.generatorClosingFuture == null)
+		{
+			this.queueingTask = SharedBackgroundTask.start(this::queueNewWorldGenRequests, 1, () -> 20,
+				e -> LOGGER.error("World gen queueing exception: " + e.getMessage(), e));
+		}
+	}
+	private void queueNewWorldGenRequests()
+	{
+		if (this.generatorClosingFuture != null || !DhApiWorldProxy.INSTANCE.worldLoaded()
 			|| DhApiWorldProxy.INSTANCE.tryGetReadOnly())
 		{
 			return;
 		}
-		
-		if (this.generationQueueRunning)
+		// Also poll with an empty waiting queue: generators use this hook to finish
+		// already-running events, including the final event in a batch.
+		this.generator.preGeneratorTaskStart();
+		// A finite batch keeps a fast generator from monopolizing a shared worker.
+		int batchSize = Math.max(1, Config.Common.MultiThreading.numberOfThreads.get());
+		for (int i = 0; i < batchSize && this.generatorClosingFuture == null && !this.isGeneratorBusy(); i++)
 		{
-			return;
+			if (!this.tryStartNextWorldGenTask(this.generationTargetPos))
+			{
+				break;
+			}
 		}
-		this.generationQueueRunning = true;
-		
-		
-		
-		// queue world generation tasks on its own thread since this process is very slow and would lag the server thread
-		this.queueingThread.execute(() ->
-		{
-			try
-			{
-				this.generator.preGeneratorTaskStart();
-				
-				// queue generation tasks until the generator is full, or there are no more tasks to generate
-				boolean taskStarted = true;
-				while (!this.isGeneratorBusy()
-						&& taskStarted)
-				{
-					taskStarted = this.tryStartNextWorldGenTask(this.generationTargetPos);
-				}
-			}
-			catch (Exception e)
-			{
-				LOGGER.error("queueing exception: " + e.getMessage(), e);
-			}
-			finally
-			{
-				this.generationQueueRunning = false;
-			}
-		});
 	}
+
 	private boolean isGeneratorBusy()
 	{
 		PriorityTaskPicker.Executor executor = ThreadPoolUtil.getWorldGenExecutor();
@@ -724,8 +707,24 @@ public class WorldGenerationQueue implements IFullDataSourceRetrievalQueue, IDeb
 	@Override
 	public CompletableFuture<Void> startClosingAsync(boolean cancelCurrentGeneration, boolean alsoInterruptRunning)
 	{
+		SharedBackgroundTask task;
+		CompletableFuture<Void> closingFuture;
+		synchronized (this)
+		{
+			if (this.generatorClosingFuture != null)
+			{
+				return this.generatorClosingFuture;
+			}
+			closingFuture = new CompletableFuture<>();
+			this.generatorClosingFuture = closingFuture;
+			task = this.queueingTask;
+		}
 		LOGGER.info("Closing world gen queue");
-		this.queueingThread.shutdownNow();
+		// Drain queue submission before taking the snapshot of in-progress work.
+		if (task != null)
+		{
+			task.close();
+		}
 		
 		
 		// stop and remove any in progress tasks
@@ -746,7 +745,7 @@ public class WorldGenerationQueue implements IFullDataSourceRetrievalQueue, IDeb
 					throwable = throwable.getCause();
 				}
 				
-				if (!UncheckedInterruptedException.isInterrupt(throwable)
+				if (throwable != null && !UncheckedInterruptedException.isInterrupt(throwable)
 					&& !(throwable instanceof CancellationException))
 				{
 					LOGGER.error("Error when terminating data generation for pos: ["+DhSectionPos.toString(genTask.pos)+"], error: ["+throwable.getMessage()+"].", throwable);
@@ -761,7 +760,18 @@ public class WorldGenerationQueue implements IFullDataSourceRetrievalQueue, IDeb
 				return null;
 			}));
 		});
-		this.generatorClosingFuture = CompletableFuture.allOf(inProgressTasksCancelingFutures.toArray(new CompletableFuture[0]));
+		CompletableFuture.allOf(inProgressTasksCancelingFutures.toArray(new CompletableFuture[0]))
+			.whenComplete((unused, error) ->
+			{
+				if (error == null)
+				{
+					closingFuture.complete(null);
+				}
+				else
+				{
+					closingFuture.completeExceptionally(error);
+				}
+			});
 		
 		return this.generatorClosingFuture;
 	}
@@ -778,16 +788,8 @@ public class WorldGenerationQueue implements IFullDataSourceRetrievalQueue, IDeb
 		LodUtil.assertTrue(this.generatorClosingFuture != null);
 		
 		
-		LOGGER.info("Shutting down world generator thread pool...");
-		
-		PriorityTaskPicker.Executor executor = ThreadPoolUtil.getWorldGenExecutor();
-		if (executor != null)
-		{
-			int queueSize = executor.getQueueSize();
-			executor.clearQueue();
-			LOGGER.info("World generator thread pool shutdown with [" + queueSize + "] incomplete tasks.");
-		}
-		
+		// The world-gen executor is shared by all levels. Only cancel this queue's tasks;
+		// clearing the shared executor would discard other dimensions' generation.
 		this.inProgressGenTasksByLodPos.values().forEach((inProgressWorldGenTaskGroup) -> inProgressWorldGenTaskGroup.future.cancel(true));
 		this.waitingTaskByPos.values().forEach((worldGenTask) -> worldGenTask.future.cancel(true));
 		

@@ -136,6 +136,9 @@ public class FullDataSourceProviderV2 implements IDebugRenderable, AutoCloseable
 	
 	//endregion
 	
+	/** Called once the concrete provider and owning level have initialized their fields. */
+	public void startBackgroundTasks() { this.updatePropagator.start(); }
+
 	
 	
 	//=================//
@@ -510,8 +513,8 @@ public class FullDataSourceProviderV2 implements IDebugRenderable, AutoCloseable
 		
 		this.isShutdownRef.set(true);
 		
-		this.dataUpdater.close();
 		this.updatePropagator.close();
+		this.dataUpdater.close();
 		this.dataMigratorV1.close();
 		
 		DEBUG_WIREFRAME_RENDERER.unregister(this, Config.Client.Advanced.Debugging.DebugWireframe.showFullDataUpdateStatus);

@@ -44,6 +44,7 @@ public class DhServerLevel extends AbstractDhServerLevel
 	{ 
 		super(saveStructure, serverLevelWrapper, serverPlayerStateManager);
 		this.serverLevelWrapper.setDhLevel(this);
+		this.startBackgroundTasks();
 	}
 	
 	
@@ -100,7 +101,6 @@ public class DhServerLevel extends AbstractDhServerLevel
 	public void close()
 	{
 		super.close();
-		this.serverside.close();
 	}
 	
 }

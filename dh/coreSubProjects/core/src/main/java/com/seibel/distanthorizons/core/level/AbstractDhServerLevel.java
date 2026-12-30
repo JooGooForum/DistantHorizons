@@ -93,6 +93,14 @@ public abstract class AbstractDhServerLevel extends AbstractDhLevel implements I
 		this.serverPlayerStateManager = serverPlayerStateManager;
 		this.requestHandler = new FullDataSourceRequestHandler(this);
 	}
+
+	/** Invoke at the end of the concrete level constructor, including clientside setup. */
+	protected void startBackgroundTasks()
+	{
+		this.serverside.fullDataFileHandler.startBackgroundTasks();
+		this.serverside.lodRequestModule.start();
+		this.requestHandler.start();
+	}
 	
 	
 	
@@ -319,9 +327,10 @@ public abstract class AbstractDhServerLevel extends AbstractDhLevel implements I
 	@Override
 	public void close()
 	{
+		this.requestHandler.close();
+		this.serverside.lodRequestModule.close();
 		super.close();
 		this.serverside.close();
-		this.requestHandler.close();
 		LOGGER.info("Closed DHLevel for [" + this.getLevelWrapper() + "].");
 	}
 	
